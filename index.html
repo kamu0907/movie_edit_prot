@@ -1,0 +1,222 @@
+<!doctype html>
+<html lang="ja">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>野球動画に書き込む</title>
+<style>
+  :root { color-scheme: dark; font: 16px system-ui, sans-serif; background:#10171b; color:#f1f6f5; }
+  * { box-sizing:border-box; }
+  body { margin:0 auto; max-width:1100px; padding:clamp(14px,3vw,32px); }
+  header, .toolbar { display:flex; align-items:center; flex-wrap:wrap; gap:10px; }
+  header { justify-content:space-between; margin-bottom:14px; }
+  h1 { margin:0; font-size:clamp(20px,4vw,28px); }
+  button, select, label.pick { font:inherit; color:inherit; border:1px solid #465860; background:#202e35; border-radius:8px; min-height:44px; padding:8px 13px; }
+  label.pick { display:inline-grid; place-items:center; background:#a5efb8; color:#10251a; font-weight:700; border:0; cursor:pointer; }
+  button { cursor:pointer; }
+  button:disabled, select:disabled { opacity:.48; cursor:default; }
+  :focus-visible, .pick:focus-within { outline:2px solid #a5efb8; outline-offset:3px; }
+  .visually-hidden { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); }
+  #stage { position:relative; display:grid; place-items:center; height:min(57vh,620px); min-height:160px; background:#080d0f; border:1px solid #384850; border-radius:12px; overflow:hidden; }
+  video { position:absolute; inset:0; width:100%; height:100%; object-fit:contain; pointer-events:none; }
+  video[hidden], canvas[hidden], #prompt[hidden] { display:none; }
+  canvas { position:absolute; touch-action:none; cursor:crosshair; }
+  #prompt { margin:16px; color:#b7c8cd; text-align:center; }
+  .toolbar { margin-top:12px; }
+  #seek { flex:1 1 150px; min-width:90px; accent-color:#a5efb8; height:44px; }
+  #time { font-variant-numeric:tabular-nums; }
+  #status { min-height:1.4em; color:#b7c8cd; overflow-wrap:anywhere; }
+</style>
+<header>
+  <h1>野球動画に書き込む</h1>
+  <label class="pick">動画を選ぶ<input class="visually-hidden" id="file" type="file" accept="video/*,.mp4,.mov"></label>
+</header>
+<div id="stage">
+  <video id="video" playsinline preload="metadata" hidden></video>
+  <canvas id="ink" aria-label="動画への書き込み領域" hidden></canvas>
+  <p id="prompt">動画を選ぶと、再生しながらペンや指で書き込めます。</p>
+</div>
+<div class="toolbar" aria-label="再生操作">
+  <button id="play" disabled>再生</button>
+  <input id="seek" type="range" min="0" max="1" step="any" value="0" aria-label="再生位置" disabled>
+  <span id="time">0:00 / 0:00</span>
+  <select id="speed" aria-label="再生速度" disabled>
+    <option value="0.25">0.25倍速</option><option value="0.5">0.5倍速</option>
+    <option value="1" selected>1倍速</option>
+  </select>
+</div>
+<div class="toolbar" aria-label="ペン操作">
+  <select id="color" aria-label="ペンの色">
+    <option value="#ffdd57">黄色</option><option value="#ff6464">赤</option>
+    <option value="#ffffff">白</option><option value="#52dfff">水色</option>
+  </select>
+  <button id="undo" disabled>元に戻す</button>
+  <button id="clear" disabled>全部消す</button>
+</div>
+<p id="status" role="status">動画は端末内で読み込みます。</p>
+<script>
+  const find = id => document.getElementById(id);
+  const fileInput = find('file');
+  const video = find('video');
+  const canvas = find('ink');
+  const stage = find('stage');
+  const prompt = find('prompt');
+  const play = find('play');
+  const seek = find('seek');
+  const speed = find('speed');
+  const color = find('color');
+  const undo = find('undo');
+  const clear = find('clear');
+  const status = find('status');
+  const time = find('time');
+  const context = canvas.getContext('2d');
+  const strokes = [];
+  let objectUrl;
+  let activePointer;
+  let currentStroke;
+
+  function paint(stroke, startIndex = 0) {
+    const {points} = stroke;
+    context.strokeStyle = context.fillStyle = stroke.color;
+    context.lineWidth = Math.max(2, canvas.width * 0.005);
+    context.lineCap = 'round';
+    context.lineJoin = 'round';
+    if (points.length === 1) {
+      context.beginPath();
+      context.arc(points[0].x * canvas.width, points[0].y * canvas.height, context.lineWidth / 2, 0, 2 * Math.PI);
+      context.fill();
+      return;
+    }
+    context.beginPath();
+    context.moveTo(points[startIndex].x * canvas.width, points[startIndex].y * canvas.height);
+    for (const point of points.slice(startIndex + 1)) {
+      context.lineTo(point.x * canvas.width, point.y * canvas.height);
+    }
+    context.stroke();
+  }
+
+  function redraw() {
+    context.clearRect(0, 0, canvas.width, canvas.height);
+    strokes.forEach(stroke => paint(stroke));
+    undo.disabled = clear.disabled = strokes.length === 0;
+  }
+
+  function layoutInk() {
+    if (canvas.hidden || !video.videoWidth || !video.videoHeight) return;
+    const scale = Math.min(video.clientWidth / video.videoWidth, video.clientHeight / video.videoHeight);
+    const width = video.videoWidth * scale;
+    const height = video.videoHeight * scale;
+    canvas.style.width = width + 'px';
+    canvas.style.height = height + 'px';
+    const density = Math.min(devicePixelRatio || 1, 2);
+    canvas.width = Math.max(1, Math.round(width * density));
+    canvas.height = Math.max(1, Math.round(height * density));
+    redraw();
+  }
+
+  function pointFor(event) {
+    const rect = canvas.getBoundingClientRect();
+    return {x:(event.clientX - rect.left) / rect.width, y:(event.clientY - rect.top) / rect.height};
+  }
+
+  canvas.addEventListener('pointerdown', event => {
+    if (activePointer !== undefined || event.button !== 0) return;
+    activePointer = event.pointerId;
+    canvas.setPointerCapture(activePointer);
+    currentStroke = {color:color.value, points:[pointFor(event)]};
+    strokes.push(currentStroke);
+    paint(currentStroke);
+    undo.disabled = clear.disabled = false;
+  });
+
+  canvas.addEventListener('pointermove', event => {
+    if (event.pointerId !== activePointer) return;
+    const samples = event.getCoalescedEvents?.();
+    const startIndex = currentStroke.points.length - 1;
+    for (const sample of samples?.length ? samples : [event]) {
+      currentStroke.points.push(pointFor(sample));
+    }
+    paint(currentStroke, startIndex);
+  });
+
+  function finishStroke(event) {
+    if (event && event.pointerId !== activePointer) return;
+    const pointer = activePointer;
+    activePointer = currentStroke = undefined;
+    if (pointer !== undefined && canvas.hasPointerCapture(pointer)) canvas.releasePointerCapture(pointer);
+  }
+
+  canvas.addEventListener('pointerup', finishStroke);
+  canvas.addEventListener('pointercancel', finishStroke);
+  canvas.addEventListener('lostpointercapture', finishStroke);
+  undo.addEventListener('click', () => { finishStroke(); strokes.pop(); redraw(); });
+  clear.addEventListener('click', () => { finishStroke(); strokes.length = 0; redraw(); });
+  new ResizeObserver(layoutInk).observe(stage);
+
+  function formatTime(seconds) {
+    if (!Number.isFinite(seconds)) return '0:00';
+    return Math.floor(seconds / 60) + ':' + String(Math.floor(seconds % 60)).padStart(2, '0');
+  }
+
+  function updateTime() {
+    const duration = Number.isFinite(video.duration) ? video.duration : 0;
+    seek.max = duration || 1;
+    seek.disabled = !duration || canvas.hidden;
+    seek.value = video.currentTime;
+    time.textContent = formatTime(video.currentTime) + ' / ' + formatTime(duration);
+  }
+
+  fileInput.addEventListener('change', () => {
+    const file = fileInput.files[0];
+    if (!file) return;
+    fileInput.value = '';
+    finishStroke();
+    strokes.length = 0;
+    redraw();
+    video.pause();
+    video.hidden = canvas.hidden = true;
+    prompt.hidden = false;
+    prompt.textContent = '動画を読み込んでいます…';
+    play.disabled = speed.disabled = seek.disabled = true;
+    status.textContent = file.name;
+    const previousUrl = objectUrl;
+    objectUrl = URL.createObjectURL(file);
+    video.src = objectUrl;
+    video.load();
+    if (previousUrl) URL.revokeObjectURL(previousUrl);
+  });
+
+  video.addEventListener('loadedmetadata', () => {
+    video.hidden = canvas.hidden = false;
+    prompt.hidden = true;
+    play.disabled = speed.disabled = false;
+    video.playbackRate = Number(speed.value);
+    layoutInk();
+    updateTime();
+  });
+  video.addEventListener('resize', layoutInk);
+  video.addEventListener('error', () => {
+    finishStroke();
+    video.hidden = canvas.hidden = true;
+    play.disabled = speed.disabled = seek.disabled = true;
+    prompt.hidden = false;
+    prompt.textContent = 'この動画は再生できませんでした。別の動画（MP4など）を選んでください。';
+  });
+  for (const event of ['timeupdate', 'durationchange', 'emptied']) video.addEventListener(event, updateTime);
+  for (const event of ['play', 'pause', 'ended']) {
+    video.addEventListener(event, () => { play.textContent = video.paused || video.ended ? '再生' : '一時停止'; });
+  }
+  play.addEventListener('click', async () => {
+    if (!video.paused && !video.ended) {
+      video.pause();
+      return;
+    }
+    try {
+      await video.play();
+    } catch {
+      status.textContent = '再生を開始できませんでした。動画を選び直してください。';
+    }
+  });
+  speed.addEventListener('change', () => { video.playbackRate = Number(speed.value); });
+  seek.addEventListener('input', () => { video.currentTime = Number(seek.value); });
+</script>
+</html>
