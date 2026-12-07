@@ -17,7 +17,7 @@
   label.pick:has(input:disabled) { opacity:.48; cursor:default; }
   a.download { text-decoration:none; display:inline-flex; align-items:center; }
   a.download[hidden] { display:none; }
-  #record[aria-pressed="true"], #voice[aria-pressed="true"] { border-color:#ff8d8d; background:#542b30; }
+  #record[aria-pressed="true"], #live[aria-pressed="true"], #voice[aria-pressed="true"] { border-color:#ff8d8d; background:#542b30; }
   #recordStatus { color:#b7c8cd; }
   :focus-visible, .pick:focus-within { outline:2px solid #a5efb8; outline-offset:3px; }
   .visually-hidden { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); }
@@ -68,8 +68,10 @@
   <button id="undoVoice" disabled>直前の音声を削除</button>
   <span id="voiceStatus" role="status"></span>
 </div>
-<div class="toolbar" aria-label="書き出し操作">
+<div class="toolbar" aria-label="動画の保存">
   <button id="record" aria-pressed="false" disabled>動画を書き出す</button>
+  <button id="live" aria-pressed="false" disabled>録画開始</button>
+  <label><input id="liveMic" type="checkbox" disabled> マイクも録る</label>
   <button id="discard" hidden>キャンセル</button>
   <button id="share" hidden>写真に保存</button>
   <a id="download" class="download" hidden>ダウンロード</a>
@@ -96,6 +98,8 @@
   const undoVoice = find('undoVoice');
   const voiceStatus = find('voiceStatus');
   const record = find('record');
+  const live = find('live');
+  const liveMic = find('liveMic');
   const share = find('share');
   const download = find('download');
   const discard = find('discard');
@@ -108,6 +112,7 @@
   let currentStroke;
   let seekPointer;
   let recording;
+  const exporting = () => recording && !recording.live;
   let downloadUrl;
   let exportedFile;
   let audioContext;
@@ -157,8 +162,8 @@
   function redraw() {
     context.clearRect(0, 0, canvas.width, canvas.height);
     drawAnnotations(context, video.currentTime);
-    undo.disabled = !!recording || strokes.length === 0;
-    clear.disabled = !!recording || !visibleStrokes(video.currentTime).length;
+    undo.disabled = !!exporting() || strokes.length === 0;
+    clear.disabled = !!exporting() || !visibleStrokes(video.currentTime).length;
   }
 
   function previewFrame() {
@@ -189,7 +194,7 @@
   }
 
   canvas.addEventListener('pointerdown', event => {
-    if (recording || activePointer !== undefined || event.button !== 0) return;
+    if (exporting() || activePointer !== undefined || event.button !== 0) return;
     activePointer = event.pointerId;
     canvas.setPointerCapture(activePointer);
     currentStroke = {color:color.value, width:Number(width.value), until:Infinity, points:[pointFor(event)]};
@@ -234,7 +239,7 @@
   function updateTime() {
     const duration = Number.isFinite(video.duration) ? video.duration : 0;
     seek.max = duration || 1;
-    seek.disabled = !!recording || !!voiceTake || !duration || canvas.hidden;
+    seek.disabled = !!exporting() || !!voiceTake || !duration || canvas.hidden;
     seek.value = video.currentTime;
     time.textContent = formatTime(video.currentTime) + ' / ' + formatTime(duration);
   }
@@ -254,7 +259,7 @@
     video.hidden = canvas.hidden = true;
     prompt.hidden = false;
     prompt.textContent = '動画を読み込んでいます…';
-    play.disabled = speed.disabled = seek.disabled = record.disabled = voice.disabled = undoVoice.disabled = true;
+    play.disabled = speed.disabled = seek.disabled = record.disabled = voice.disabled = undoVoice.disabled = live.disabled = liveMic.disabled = true;
     status.textContent = file.name;
     const previousUrl = objectUrl;
     objectUrl = URL.createObjectURL(file);
@@ -277,7 +282,7 @@
   video.addEventListener('error', () => {
     finishStroke();
     video.hidden = canvas.hidden = true;
-    play.disabled = speed.disabled = seek.disabled = record.disabled = voice.disabled = undoVoice.disabled = true;
+    play.disabled = speed.disabled = seek.disabled = record.disabled = voice.disabled = undoVoice.disabled = live.disabled = liveMic.disabled = true;
     prompt.hidden = false;
     prompt.textContent = 'この動画は再生できませんでした。別の動画（MP4など）を選んでください。';
   });
@@ -349,6 +354,8 @@
     voice.disabled = !canNarrate || !available || !!recording || (!!voiceTake && !voiceTake.started);
     undoVoice.disabled = !narration.length || !!recording || !!voiceTake || !available;
     record.disabled = !canRecord || !available || !!recording || !!voiceTake;
+    live.disabled = recording ? !recording.live || !recording.started || !!recording.stopping : record.disabled;
+    liveMic.disabled = !canNarrate || record.disabled;
   }
 
   function stopNarration() {
@@ -369,7 +376,8 @@
       const source = audioContext.createBufferSource();
       source.buffer = take.buffer;
       source.playbackRate.value = rate;
-      source.connect(recording?.audio || audioContext.destination);
+      if (recording?.audio) source.connect(recording.audio);
+      if (!recording?.audio || recording.live) source.connect(audioContext.destination);
       source.addEventListener('ended', () => narrationSources.delete(source), {once:true});
       source.start(now + (startAt - position) / rate, startAt - take.start, take.end - startAt);
       narrationSources.add(source);
@@ -515,10 +523,14 @@
     session.events.abort();
     stopNarration();
     if (session.audio) audioSource.disconnect(session.audio);
+    session.micSource?.disconnect();
+    session.micStream?.getTracks().forEach(track => track.stop());
     session.stream.getTracks().forEach(track => track.stop());
-    video.pause();
-    video.currentTime = session.position;
-    video.playbackRate = Number(speed.value);
+    if (!session.live) {
+      video.pause();
+      video.currentTime = session.position;
+      video.playbackRate = Number(speed.value);
+    }
     recording = undefined;
     fileInput.disabled = false;
     play.disabled = speed.disabled = canvas.hidden;
@@ -526,14 +538,17 @@
     discard.hidden = true;
     discard.disabled = false;
     record.setAttribute('aria-pressed', 'false');
+    live.textContent = '録画開始';
+    live.setAttribute('aria-pressed', 'false');
     updateTime();
+    if (session.live) playNarration();
     redraw();
   }
 
   function finishExport(session) {
     restoreEditor(session);
     if (session.cancelled) {
-      recordStatus.textContent = '書き出しをキャンセルしました。';
+      recordStatus.textContent = session.live ? '録画をキャンセルしました。' : '書き出しをキャンセルしました。';
       return;
     }
     if (session.failed || !session.chunks.length) {
@@ -543,7 +558,8 @@
     const mimeType = (session.chunks[0].type || session.recorder.mimeType).split(';')[0];
     const extension = mimeType === 'video/mp4' ? 'mp4' : 'webm';
     resetExportResult();
-    exportedFile = new File(session.chunks, '野球動画-解説.' + extension, {type:mimeType});
+    const name = session.live ? '野球動画-録画' : '野球動画-解説';
+    exportedFile = new File(session.chunks, name + '.' + extension, {type:mimeType});
     downloadUrl = URL.createObjectURL(exportedFile);
     download.href = downloadUrl;
     download.download = exportedFile.name;
@@ -555,7 +571,7 @@
     share.textContent = extension === 'mp4' ? '写真に保存' : '動画を共有';
     recordStatus.textContent = canShareFile && extension === 'mp4'
       ? '「写真に保存」を押して、共有メニューで「ビデオを保存」を選べます。'
-      : '書き出しが完了しました。';
+      : session.live ? '録画が完了しました。' : '書き出しが完了しました。';
   }
 
   function resetExportResult() {
@@ -581,7 +597,7 @@
     if (recording !== session || session.stopping) return;
     session.stopping = true;
     cancelAnimationFrame(session.frame);
-    discard.disabled = true;
+    discard.disabled = live.disabled = true;
     if (session.recorder?.state === 'inactive' || !session.recorder) {
       finishExport(session);
     } else {
@@ -589,13 +605,17 @@
     }
   }
 
-  function startExport() {
+  async function startExport(liveMode = false) {
     if (recording || voiceTake) return;
     const picture = document.createElement('canvas');
     const scale = Math.min(1, 1280 / Math.max(video.videoWidth, video.videoHeight));
     picture.width = Math.max(2, Math.round(video.videoWidth * scale / 2) * 2);
     picture.height = Math.max(2, Math.round(video.videoHeight * scale / 2) * 2);
     const output = picture.getContext('2d');
+    const frame = document.createElement('canvas');
+    frame.width = picture.width;
+    frame.height = picture.height;
+    const source = frame.getContext('2d', {alpha:false});
     let stream;
     try {
       stream = picture.captureStream(30);
@@ -604,20 +624,31 @@
       return;
     }
     const session = {
-      stream, position:video.currentTime, chunks:[], events:new AbortController()
+      stream, live:liveMode, position:video.currentTime, chunks:[], events:new AbortController()
     };
     finishStroke();
     recording = session;
-    fileInput.disabled = play.disabled = seek.disabled = speed.disabled = record.disabled = true;
+    fileInput.disabled = true;
+    if (!liveMode) play.disabled = seek.disabled = speed.disabled = true;
+    updateAudioControls();
     discard.hidden = false;
-    record.setAttribute('aria-pressed', 'true');
-    recordStatus.textContent = '書き出しを準備しています…';
+    (liveMode ? live : record).setAttribute('aria-pressed', 'true');
+    recordStatus.textContent = liveMode ? '録画を準備しています…' : '書き出しを準備しています…';
     redraw();
 
     function paintFrame() {
-      output.drawImage(video, 0, 0, picture.width, picture.height);
-      drawAnnotations(output, video.currentTime);
-      const progress = '書き出し中 ' + formatTime(video.currentTime) + ' / ' + formatTime(video.duration);
+      if (video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA && !video.seeking) {
+        source.drawImage(video, 0, 0, picture.width, picture.height);
+      }
+      output.drawImage(frame, 0, 0);
+      if (liveMode) {
+        output.drawImage(canvas, 0, 0, picture.width, picture.height);
+      } else {
+        drawAnnotations(output, video.currentTime);
+      }
+      const progress = liveMode
+        ? '録画中 ' + formatTime((performance.now() - session.startedAt) / 1000)
+        : '書き出し中 ' + formatTime(video.currentTime) + ' / ' + formatTime(video.duration);
       if (recordStatus.textContent !== progress) recordStatus.textContent = progress;
       session.frame = requestAnimationFrame(paintFrame);
     }
@@ -629,6 +660,16 @@
 
     try {
       session.audio = mixSourceAudio(stream);
+      if (liveMode && liveMic.checked) {
+        const micStream = await navigator.mediaDevices.getUserMedia({audio:true});
+        if (recording !== session) {
+          micStream.getTracks().forEach(track => track.stop());
+          return;
+        }
+        session.micStream = micStream;
+        session.micSource = audioContext.createMediaStreamSource(micStream);
+        session.micSource.connect(session.audio);
+      }
       const types = [
         'video/mp4;codecs=avc1,mp4a.40.2', 'video/mp4',
         'video/webm;codecs=vp8,opus', 'video/webm'
@@ -645,6 +686,17 @@
       });
 
       const {signal} = session.events;
+      video.addEventListener('error', failExport, {signal});
+      if (liveMode) {
+        recorder.start(1000);
+        session.started = true;
+        session.startedAt = performance.now();
+        live.textContent = '録画を保存';
+        updateAudioControls();
+        playNarration();
+        paintFrame();
+        return;
+      }
       video.addEventListener('playing', () => {
         try {
           if (recorder.state === 'inactive') recorder.start(1000);
@@ -660,18 +712,30 @@
         if (recorder.state === 'recording') recorder.pause();
       }, {signal});
       video.addEventListener('ended', () => stopExport(session), {signal});
-      video.addEventListener('error', failExport, {signal});
 
       video.pause();
       video.playbackRate = 1;
       video.currentTime = 0;
       video.play().catch(failExport);
-    } catch {
+    } catch (error) {
       failExport();
+      if (liveMode && error.name === 'NotAllowedError') {
+        recordStatus.textContent = 'マイクの使用が許可されませんでした。';
+      }
     }
   }
 
-  record.addEventListener('click', startExport);
+  record.addEventListener('click', () => startExport());
+  live.addEventListener('click', () => {
+    if (recording?.live) stopExport(recording);
+    else startExport(true);
+  });
+  window.addEventListener('pagehide', () => {
+    if (!recording?.live) return;
+    recording.micStream?.getTracks().forEach(track => track.stop());
+    recording.cancelled = true;
+    stopExport(recording);
+  });
   discard.addEventListener('click', () => {
     if (!recording) return;
     recording.cancelled = true;
