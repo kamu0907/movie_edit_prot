@@ -63,9 +63,9 @@
   <button id="undo" disabled>元に戻す</button>
   <button id="clear" disabled>全部消す</button>
 </div>
-<div class="toolbar" aria-label="録画操作">
+<div class="toolbar" aria-label="書き出し操作">
   <button id="record" aria-pressed="false" disabled>動画を保存</button>
-  <button id="discard" hidden>録画を破棄</button>
+  <button id="discard" hidden>キャンセル</button>
   <a id="download" class="download" hidden>ダウンロード</a>
   <span id="recordStatus" role="status"></span>
 </div>
@@ -102,32 +102,50 @@
   let audioContext;
   let audioSource;
 
-  if (!canRecord) recordStatus.textContent = 'このブラウザでは録画できません。';
+  if (!canRecord) recordStatus.textContent = 'このブラウザでは動画を書き出せません。';
 
-  function paint(stroke, startIndex = 0) {
-    const {points} = stroke;
-    context.strokeStyle = context.fillStyle = stroke.color;
-    context.lineWidth = Math.max(2, canvas.width * stroke.width);
-    context.lineCap = 'round';
-    context.lineJoin = 'round';
-    if (points.length === 1) {
-      context.beginPath();
-      context.arc(points[0].x * canvas.width, points[0].y * canvas.height, context.lineWidth / 2, 0, 2 * Math.PI);
-      context.fill();
-      return;
+  function paint(target, stroke, at) {
+    const {width, height} = target.canvas;
+    target.strokeStyle = target.fillStyle = stroke.color;
+    target.lineWidth = Math.max(width * 0.001, width * stroke.width);
+    target.lineCap = target.lineJoin = 'round';
+    let previous;
+    for (const point of stroke.points) {
+      if (point.at > at) {
+        previous = undefined;
+        continue;
+      }
+      target.beginPath();
+      if (previous) {
+        target.moveTo(previous.x * width, previous.y * height);
+        target.lineTo(point.x * width, point.y * height);
+        target.stroke();
+      } else {
+        target.arc(point.x * width, point.y * height, target.lineWidth / 2, 0, 2 * Math.PI);
+        target.fill();
+      }
+      previous = point;
     }
-    context.beginPath();
-    context.moveTo(points[startIndex].x * canvas.width, points[startIndex].y * canvas.height);
-    for (const point of points.slice(startIndex + 1)) {
-      context.lineTo(point.x * canvas.width, point.y * canvas.height);
-    }
-    context.stroke();
+  }
+
+  function visibleStrokes(at) {
+    return strokes.filter(stroke => at < stroke.until && stroke.points.some(point => point.at <= at));
+  }
+
+  function drawAnnotations(target, at) {
+    visibleStrokes(at).forEach(stroke => paint(target, stroke, at));
   }
 
   function redraw() {
     context.clearRect(0, 0, canvas.width, canvas.height);
-    strokes.forEach(stroke => paint(stroke));
-    undo.disabled = clear.disabled = strokes.length === 0;
+    drawAnnotations(context, video.currentTime);
+    undo.disabled = !!recording || strokes.length === 0;
+    clear.disabled = !!recording || !visibleStrokes(video.currentTime).length;
+  }
+
+  function previewFrame() {
+    redraw();
+    if (!video.paused && !video.ended) requestAnimationFrame(previewFrame);
   }
 
   function layoutInk() {
@@ -145,28 +163,29 @@
 
   function pointFor(event) {
     const rect = canvas.getBoundingClientRect();
-    return {x:(event.clientX - rect.left) / rect.width, y:(event.clientY - rect.top) / rect.height};
+    return {
+      x:(event.clientX - rect.left) / rect.width,
+      y:(event.clientY - rect.top) / rect.height,
+      at:Math.min(video.currentTime, Math.max(0, video.duration - 1 / 30))
+    };
   }
 
   canvas.addEventListener('pointerdown', event => {
-    if (activePointer !== undefined || event.button !== 0) return;
-    ensureRecording();
+    if (recording || activePointer !== undefined || event.button !== 0) return;
     activePointer = event.pointerId;
     canvas.setPointerCapture(activePointer);
-    currentStroke = {color:color.value, width:Number(width.value), points:[pointFor(event)]};
+    currentStroke = {color:color.value, width:Number(width.value), until:Infinity, points:[pointFor(event)]};
     strokes.push(currentStroke);
-    paint(currentStroke);
-    undo.disabled = clear.disabled = false;
+    redraw();
   });
 
   canvas.addEventListener('pointermove', event => {
     if (event.pointerId !== activePointer) return;
     const samples = event.getCoalescedEvents?.();
-    const startIndex = currentStroke.points.length - 1;
     for (const sample of samples?.length ? samples : [event]) {
       currentStroke.points.push(pointFor(sample));
     }
-    paint(currentStroke, startIndex);
+    redraw();
   });
 
   function finishStroke(event) {
@@ -180,7 +199,13 @@
   canvas.addEventListener('pointercancel', finishStroke);
   canvas.addEventListener('lostpointercapture', finishStroke);
   undo.addEventListener('click', () => { finishStroke(); strokes.pop(); redraw(); });
-  clear.addEventListener('click', () => { finishStroke(); strokes.length = 0; redraw(); });
+  clear.textContent = 'この場面から線を消す';
+  clear.addEventListener('click', () => {
+    finishStroke();
+    const at = video.currentTime;
+    for (const stroke of visibleStrokes(at)) stroke.until = at;
+    redraw();
+  });
   new ResizeObserver(layoutInk).observe(stage);
 
   function formatTime(seconds) {
@@ -191,7 +216,7 @@
   function updateTime() {
     const duration = Number.isFinite(video.duration) ? video.duration : 0;
     seek.max = duration || 1;
-    seek.disabled = !duration || canvas.hidden;
+    seek.disabled = !!recording || !duration || canvas.hidden;
     seek.value = video.currentTime;
     time.textContent = formatTime(video.currentTime) + ' / ' + formatTime(duration);
   }
@@ -220,7 +245,8 @@
     video.hidden = canvas.hidden = false;
     prompt.hidden = true;
     play.disabled = speed.disabled = false;
-    if (canRecord) recordStatus.textContent = '再生や書き込みを始めると自動で録画します。';
+    record.disabled = !canRecord || !Number.isFinite(video.duration) || video.duration <= 0;
+    if (canRecord) recordStatus.textContent = '書き込みは元動画の再生位置に合わせて保存されます。';
     video.playbackRate = Number(speed.value);
     layoutInk();
     updateTime();
@@ -234,6 +260,8 @@
     prompt.textContent = 'この動画は再生できませんでした。別の動画（MP4など）を選んでください。';
   });
   for (const event of ['timeupdate', 'durationchange', 'emptied']) video.addEventListener(event, updateTime);
+  for (const event of ['seeked', 'pause', 'ended']) video.addEventListener(event, redraw);
+  video.addEventListener('play', previewFrame);
   for (const event of ['play', 'pause', 'ended']) {
     video.addEventListener(event, () => { play.textContent = video.paused || video.ended ? '再生' : '一時停止'; });
   }
@@ -242,7 +270,6 @@
       video.pause();
       return;
     }
-    ensureRecording();
     if (audioContext?.state === 'suspended') audioContext.resume().catch(() => {});
     try {
       await video.play();
@@ -252,7 +279,6 @@
   });
   speed.addEventListener('change', () => { video.playbackRate = Number(speed.value); });
   seek.addEventListener('input', () => {
-    ensureRecording();
     video.currentTime = Number(seek.value);
   });
 
@@ -261,13 +287,13 @@
     const progress = (event.clientX - bounds.left) / bounds.width;
     video.currentTime = Math.min(1, Math.max(0, progress)) * video.duration;
     updateTime();
+    redraw();
   }
 
   seek.addEventListener('pointerdown', event => {
     if (seek.disabled || seekPointer !== undefined || event.button !== 0) return;
     event.preventDefault();
     seek.focus({preventScroll:true});
-    ensureRecording();
     seekPointer = event.pointerId;
     seek.setPointerCapture(seekPointer);
     scrub(event);
@@ -297,52 +323,95 @@
     return destination;
   }
 
-  function releaseRecording(session) {
+  function restoreEditor(session) {
     cancelAnimationFrame(session.frame);
+    session.events.abort();
     if (session.audio) audioSource.disconnect(session.audio);
     session.stream.getTracks().forEach(track => track.stop());
+    video.pause();
+    video.currentTime = session.position;
+    video.playbackRate = Number(speed.value);
     recording = undefined;
     fileInput.disabled = false;
-    record.disabled = true;
+    play.disabled = speed.disabled = canvas.hidden;
+    record.disabled = canvas.hidden;
     discard.hidden = true;
     discard.disabled = false;
     record.setAttribute('aria-pressed', 'false');
+    updateTime();
+    redraw();
   }
 
-  function finishRecording(session) {
-    if (session.discarded) {
-      recordStatus.textContent = '次の操作から新しく録画します。';
-    } else if (session.failed || !session.chunks.length) {
-      recordStatus.textContent = '録画を保存できませんでした。';
-    } else {
-      const mimeType = session.chunks[0].type || session.recorder.mimeType;
-      const extension = mimeType.includes('mp4') ? 'mp4' : 'webm';
-      const result = new Blob(session.chunks, {type:mimeType});
-      if (downloadUrl) URL.revokeObjectURL(downloadUrl);
-      downloadUrl = URL.createObjectURL(result);
-      download.href = downloadUrl;
-      download.download = '野球動画-解説.' + extension;
-      download.hidden = false;
-      recordStatus.textContent = '保存が始まらない場合は「ダウンロード」を押してください。';
-      download.click();
+  function finishExport(session) {
+    restoreEditor(session);
+    if (session.cancelled) {
+      recordStatus.textContent = '書き出しをキャンセルしました。';
+      return;
     }
-    releaseRecording(session);
+    if (session.failed || !session.chunks.length) {
+      recordStatus.textContent = '動画を書き出せませんでした。';
+      return;
+    }
+    const mimeType = session.chunks[0].type || session.recorder.mimeType;
+    const extension = mimeType.includes('mp4') ? 'mp4' : 'webm';
+    if (downloadUrl) URL.revokeObjectURL(downloadUrl);
+    downloadUrl = URL.createObjectURL(new Blob(session.chunks, {type:mimeType}));
+    download.href = downloadUrl;
+    download.download = '野球動画-解説.' + extension;
+    download.hidden = false;
+    recordStatus.textContent = '書き出しが完了しました。';
+    download.click();
   }
 
-  function ensureRecording() {
-    if (canRecord && !recording && !canvas.hidden) startRecording();
+  function stopExport(session) {
+    if (recording !== session || session.stopping) return;
+    session.stopping = true;
+    cancelAnimationFrame(session.frame);
+    discard.disabled = true;
+    if (session.recorder?.state === 'inactive' || !session.recorder) {
+      finishExport(session);
+    } else {
+      session.recorder.stop();
+    }
   }
 
-  function startRecording() {
+  function startExport() {
     const picture = document.createElement('canvas');
-    const sourceFrame = document.createElement('canvas');
     const scale = Math.min(1, 1280 / Math.max(video.videoWidth, video.videoHeight));
-    picture.width = sourceFrame.width = Math.max(2, Math.round(video.videoWidth * scale / 2) * 2);
-    picture.height = sourceFrame.height = Math.max(2, Math.round(video.videoHeight * scale / 2) * 2);
+    picture.width = Math.max(2, Math.round(video.videoWidth * scale / 2) * 2);
+    picture.height = Math.max(2, Math.round(video.videoHeight * scale / 2) * 2);
     const output = picture.getContext('2d');
-    const frame = sourceFrame.getContext('2d');
-    const stream = picture.captureStream(30);
-    const session = {stream, chunks:[], audio:null, frame:0, failed:false};
+    let stream;
+    try {
+      stream = picture.captureStream(30);
+    } catch {
+      recordStatus.textContent = '動画を書き出せませんでした。';
+      return;
+    }
+    const session = {
+      stream, position:video.currentTime, chunks:[], events:new AbortController()
+    };
+    finishStroke();
+    recording = session;
+    fileInput.disabled = play.disabled = seek.disabled = speed.disabled = record.disabled = true;
+    discard.hidden = false;
+    record.setAttribute('aria-pressed', 'true');
+    recordStatus.textContent = '書き出しを準備しています…';
+    redraw();
+
+    function paintFrame() {
+      output.drawImage(video, 0, 0, picture.width, picture.height);
+      drawAnnotations(output, video.currentTime);
+      const progress = '書き出し中 ' + formatTime(video.currentTime) + ' / ' + formatTime(video.duration);
+      if (recordStatus.textContent !== progress) recordStatus.textContent = progress;
+      session.frame = requestAnimationFrame(paintFrame);
+    }
+
+    function failExport() {
+      session.failed = true;
+      stopExport(session);
+    }
+
     try {
       session.audio = mixSourceAudio(stream);
       const types = ['video/mp4', 'video/webm;codecs=vp8,opus', 'video/webm'];
@@ -352,51 +421,43 @@
       recorder.addEventListener('dataavailable', event => {
         if (event.data.size) session.chunks.push(event.data);
       });
-      recorder.addEventListener('error', () => { session.failed = true; });
-      recorder.addEventListener('stop', () => finishRecording(session));
+      recorder.addEventListener('error', failExport);
+      recorder.addEventListener('stop', () => {
+        if (recording === session) finishExport(session);
+      });
 
-      const startedAt = performance.now();
-      let lastFrameAt = -Infinity;
-      function paintRecording(now) {
-        if (now - lastFrameAt >= 32) {
-          lastFrameAt = now;
-          if (video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA && !video.seeking) {
-            frame.drawImage(video, 0, 0, picture.width, picture.height);
-          }
-          output.fillStyle = '#000';
-          output.fillRect(0, 0, picture.width, picture.height);
-          output.drawImage(sourceFrame, 0, 0);
-          output.drawImage(canvas, 0, 0, picture.width, picture.height);
-          const elapsed = '録画中 ' + formatTime((now - startedAt) / 1000);
-          if (recordStatus.textContent !== elapsed) recordStatus.textContent = elapsed;
+      const {signal} = session.events;
+      video.addEventListener('playing', () => {
+        try {
+          if (recorder.state === 'inactive') recorder.start(1000);
+          if (recorder.state === 'paused') recorder.resume();
+          cancelAnimationFrame(session.frame);
+          paintFrame();
+        } catch {
+          failExport();
         }
-        session.frame = requestAnimationFrame(paintRecording);
-      }
+      }, {signal});
+      video.addEventListener('waiting', () => {
+        cancelAnimationFrame(session.frame);
+        if (recorder.state === 'recording') recorder.pause();
+      }, {signal});
+      video.addEventListener('ended', () => stopExport(session), {signal});
+      video.addEventListener('error', failExport, {signal});
 
-      recorder.start(1000);
-      recording = session;
-      fileInput.disabled = true;
-      record.disabled = false;
-      discard.hidden = false;
-      record.setAttribute('aria-pressed', 'true');
-      paintRecording(startedAt);
+      video.pause();
+      video.playbackRate = 1;
+      video.currentTime = 0;
+      video.play().catch(failExport);
     } catch {
-      releaseRecording(session);
-      recordStatus.textContent = '録画を開始できませんでした。';
+      failExport();
     }
   }
 
-  function stopRecording(discarded) {
-    if (!recording || recording.recorder.state === 'inactive') return;
-    recording.discarded = discarded;
-    if (discarded) video.pause();
-    record.disabled = discard.disabled = true;
-    cancelAnimationFrame(recording.frame);
-    recordStatus.textContent = discarded ? '録画を破棄しています…' : '動画を作成しています…';
-    recording.recorder.stop();
-  }
-
-  record.addEventListener('click', () => stopRecording(false));
-  discard.addEventListener('click', () => stopRecording(true));
+  record.addEventListener('click', startExport);
+  discard.addEventListener('click', () => {
+    if (!recording) return;
+    recording.cancelled = true;
+    stopExport(recording);
+  });
 </script>
 </html>
