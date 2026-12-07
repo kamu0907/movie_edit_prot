@@ -64,8 +64,9 @@
   <button id="clear" disabled>全部消す</button>
 </div>
 <div class="toolbar" aria-label="書き出し操作">
-  <button id="record" aria-pressed="false" disabled>動画を保存</button>
+  <button id="record" aria-pressed="false" disabled>動画を書き出す</button>
   <button id="discard" hidden>キャンセル</button>
+  <button id="share" hidden>写真に保存</button>
   <a id="download" class="download" hidden>ダウンロード</a>
   <span id="recordStatus" role="status"></span>
 </div>
@@ -87,6 +88,7 @@
   const status = find('status');
   const time = find('time');
   const record = find('record');
+  const share = find('share');
   const download = find('download');
   const discard = find('discard');
   const recordStatus = find('recordStatus');
@@ -99,6 +101,7 @@
   let seekPointer;
   let recording;
   let downloadUrl;
+  let exportedFile;
   let audioContext;
   let audioSource;
 
@@ -225,6 +228,7 @@
     const file = fileInput.files[0];
     if (!file) return;
     fileInput.value = '';
+    resetExportResult();
     finishStroke();
     strokes.length = 0;
     redraw();
@@ -352,16 +356,42 @@
       recordStatus.textContent = '動画を書き出せませんでした。';
       return;
     }
-    const mimeType = session.chunks[0].type || session.recorder.mimeType;
-    const extension = mimeType.includes('mp4') ? 'mp4' : 'webm';
-    if (downloadUrl) URL.revokeObjectURL(downloadUrl);
-    downloadUrl = URL.createObjectURL(new Blob(session.chunks, {type:mimeType}));
+    const mimeType = (session.chunks[0].type || session.recorder.mimeType).split(';')[0];
+    const extension = mimeType === 'video/mp4' ? 'mp4' : 'webm';
+    resetExportResult();
+    exportedFile = new File(session.chunks, '野球動画-解説.' + extension, {type:mimeType});
+    downloadUrl = URL.createObjectURL(exportedFile);
     download.href = downloadUrl;
-    download.download = '野球動画-解説.' + extension;
+    download.download = exportedFile.name;
     download.hidden = false;
-    recordStatus.textContent = '書き出しが完了しました。';
-    download.click();
+
+    const canShareFile = typeof navigator.share === 'function' &&
+      navigator.canShare?.({files:[exportedFile]});
+    share.hidden = !canShareFile;
+    share.textContent = extension === 'mp4' ? '写真に保存' : '動画を共有';
+    recordStatus.textContent = canShareFile && extension === 'mp4'
+      ? '「写真に保存」を押して、共有メニューで「ビデオを保存」を選べます。'
+      : '書き出しが完了しました。';
   }
+
+  function resetExportResult() {
+    if (downloadUrl) URL.revokeObjectURL(downloadUrl);
+    downloadUrl = exportedFile = undefined;
+    download.removeAttribute('href');
+    download.hidden = share.hidden = true;
+  }
+
+  share.addEventListener('click', async () => {
+    if (!exportedFile) return;
+    const file = exportedFile;
+    try {
+      await navigator.share({files:[file]});
+    } catch (error) {
+      if (error.name !== 'AbortError' && exportedFile === file) {
+        recordStatus.textContent = '共有メニューを開けませんでした。ダウンロードで保存できます。';
+      }
+    }
+  });
 
   function stopExport(session) {
     if (recording !== session || session.stopping) return;
@@ -414,7 +444,10 @@
 
     try {
       session.audio = mixSourceAudio(stream);
-      const types = ['video/mp4', 'video/webm;codecs=vp8,opus', 'video/webm'];
+      const types = [
+        'video/mp4;codecs=avc1,mp4a.40.2', 'video/mp4',
+        'video/webm;codecs=vp8,opus', 'video/webm'
+      ];
       const mimeType = types.find(type => MediaRecorder.isTypeSupported(type));
       const recorder = new MediaRecorder(stream, mimeType ? {mimeType} : undefined);
       session.recorder = recorder;
