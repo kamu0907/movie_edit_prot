@@ -17,7 +17,7 @@
   label.pick:has(input:disabled) { opacity:.48; cursor:default; }
   a.download { text-decoration:none; display:inline-flex; align-items:center; }
   a.download[hidden] { display:none; }
-  #record[aria-pressed="true"] { border-color:#ff8d8d; background:#542b30; }
+  #record[aria-pressed="true"], #voice[aria-pressed="true"] { border-color:#ff8d8d; background:#542b30; }
   #recordStatus { color:#b7c8cd; }
   :focus-visible, .pick:focus-within { outline:2px solid #a5efb8; outline-offset:3px; }
   .visually-hidden { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); }
@@ -63,6 +63,11 @@
   <button id="undo" disabled>元に戻す</button>
   <button id="clear" disabled>全部消す</button>
 </div>
+<div class="toolbar" aria-label="解説音声">
+  <button id="voice" aria-pressed="false" disabled>声を録る</button>
+  <button id="undoVoice" disabled>直前の音声を削除</button>
+  <span id="voiceStatus" role="status"></span>
+</div>
 <div class="toolbar" aria-label="書き出し操作">
   <button id="record" aria-pressed="false" disabled>動画を書き出す</button>
   <button id="discard" hidden>キャンセル</button>
@@ -87,6 +92,9 @@
   const clear = find('clear');
   const status = find('status');
   const time = find('time');
+  const voice = find('voice');
+  const undoVoice = find('undoVoice');
+  const voiceStatus = find('voiceStatus');
   const record = find('record');
   const share = find('share');
   const download = find('download');
@@ -104,6 +112,13 @@
   let exportedFile;
   let audioContext;
   let audioSource;
+  let voiceTake;
+  const narration = [];
+  const narrationSources = new Set();
+  const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+  const canNarrate = !!AudioContextClass && canRecord && !!navigator.mediaDevices?.getUserMedia;
+
+  if (!canNarrate) voiceStatus.textContent = 'このブラウザではマイク録音を使えません。';
 
   if (!canRecord) recordStatus.textContent = 'このブラウザでは動画を書き出せません。';
 
@@ -219,7 +234,7 @@
   function updateTime() {
     const duration = Number.isFinite(video.duration) ? video.duration : 0;
     seek.max = duration || 1;
-    seek.disabled = !!recording || !duration || canvas.hidden;
+    seek.disabled = !!recording || !!voiceTake || !duration || canvas.hidden;
     seek.value = video.currentTime;
     time.textContent = formatTime(video.currentTime) + ' / ' + formatTime(duration);
   }
@@ -229,6 +244,9 @@
     if (!file) return;
     fileInput.value = '';
     resetExportResult();
+    stopNarration();
+    narration.length = 0;
+    if (canNarrate) voiceStatus.textContent = '';
     finishStroke();
     strokes.length = 0;
     redraw();
@@ -236,7 +254,7 @@
     video.hidden = canvas.hidden = true;
     prompt.hidden = false;
     prompt.textContent = '動画を読み込んでいます…';
-    play.disabled = speed.disabled = seek.disabled = record.disabled = true;
+    play.disabled = speed.disabled = seek.disabled = record.disabled = voice.disabled = undoVoice.disabled = true;
     status.textContent = file.name;
     const previousUrl = objectUrl;
     objectUrl = URL.createObjectURL(file);
@@ -249,7 +267,7 @@
     video.hidden = canvas.hidden = false;
     prompt.hidden = true;
     play.disabled = speed.disabled = false;
-    record.disabled = !canRecord || !Number.isFinite(video.duration) || video.duration <= 0;
+    updateAudioControls();
     if (canRecord) recordStatus.textContent = '書き込みは元動画の再生位置に合わせて保存されます。';
     video.playbackRate = Number(speed.value);
     layoutInk();
@@ -259,13 +277,27 @@
   video.addEventListener('error', () => {
     finishStroke();
     video.hidden = canvas.hidden = true;
-    play.disabled = speed.disabled = seek.disabled = record.disabled = true;
+    play.disabled = speed.disabled = seek.disabled = record.disabled = voice.disabled = undoVoice.disabled = true;
     prompt.hidden = false;
     prompt.textContent = 'この動画は再生できませんでした。別の動画（MP4など）を選んでください。';
   });
   for (const event of ['timeupdate', 'durationchange', 'emptied']) video.addEventListener(event, updateTime);
   for (const event of ['seeked', 'pause', 'ended']) video.addEventListener(event, redraw);
   video.addEventListener('play', previewFrame);
+  for (const event of ['playing', 'seeked', 'ratechange']) video.addEventListener(event, playNarration);
+  for (const event of ['waiting', 'seeking', 'pause', 'ended']) video.addEventListener(event, stopNarration);
+  for (const event of ['pause', 'ended', 'waiting', 'error']) {
+    video.addEventListener(event, () => {
+      if (voiceTake?.recorder?.state === 'recording') stopVoiceTake();
+    });
+  }
+  window.addEventListener('pagehide', () => {
+    if (voiceTake) {
+      voiceTake.cancelled = true;
+      stopVoiceTake();
+      voiceTake?.stream?.getTracks().forEach(track => track.stop());
+    }
+  });
   for (const event of ['play', 'pause', 'ended']) {
     video.addEventListener(event, () => { play.textContent = video.paused || video.ended ? '再生' : '一時停止'; });
   }
@@ -312,8 +344,159 @@
     if (event.pointerId === seekPointer) seekPointer = undefined;
   });
 
+  function updateAudioControls() {
+    const available = !canvas.hidden && Number.isFinite(video.duration) && video.duration > 0;
+    voice.disabled = !canNarrate || !available || !!recording || (!!voiceTake && !voiceTake.started);
+    undoVoice.disabled = !narration.length || !!recording || !!voiceTake || !available;
+    record.disabled = !canRecord || !available || !!recording || !!voiceTake;
+  }
+
+  function stopNarration() {
+    for (const source of narrationSources) source.stop();
+    narrationSources.clear();
+  }
+
+  function playNarration() {
+    stopNarration();
+    if (voiceTake || !narration.length || video.paused || video.seeking || video.ended ||
+        video.readyState < HTMLMediaElement.HAVE_FUTURE_DATA) return;
+    const position = video.currentTime;
+    const rate = video.playbackRate;
+    const now = audioContext.currentTime;
+    for (const take of narration) {
+      const startAt = Math.max(take.start, position);
+      if (startAt >= take.end) continue;
+      const source = audioContext.createBufferSource();
+      source.buffer = take.buffer;
+      source.playbackRate.value = rate;
+      source.connect(recording?.audio || audioContext.destination);
+      source.addEventListener('ended', () => narrationSources.delete(source), {once:true});
+      source.start(now + (startAt - position) / rate, startAt - take.start, take.end - startAt);
+      narrationSources.add(source);
+    }
+  }
+
+  function releaseVoiceTake(take) {
+    take.events.abort();
+    take.stream?.getTracks().forEach(track => track.stop());
+    if (voiceTake !== take) return;
+    voiceTake = undefined;
+    fileInput.disabled = false;
+    play.disabled = speed.disabled = canvas.hidden;
+    video.playbackRate = Number(speed.value);
+    voice.textContent = '声を録る';
+    voice.setAttribute('aria-pressed', 'false');
+    updateAudioControls();
+    updateTime();
+  }
+
+  async function finishVoiceTake(take) {
+    take.stream.getTracks().forEach(track => track.stop());
+    try {
+      if (take.cancelled) return;
+      if (take.failed || !take.chunks.length) throw new Error('Empty narration');
+      const bytes = await new Blob(take.chunks, {type:take.recorder.mimeType}).arrayBuffer();
+      const buffer = await audioContext.decodeAudioData(bytes);
+      const end = Math.min(take.start + buffer.duration, take.end ?? video.currentTime, video.duration);
+      if (end <= take.start) throw new Error('Empty narration range');
+      narration.push({start:take.start, end, buffer});
+      voiceStatus.textContent = '解説音声を追加しました（' + formatTime(take.start) + '〜' + formatTime(end) + '）。';
+    } catch {
+      if (!take.cancelled) voiceStatus.textContent = '解説音声を保存できませんでした。';
+    } finally {
+      releaseVoiceTake(take);
+    }
+  }
+
+  function stopVoiceTake() {
+    if (!voiceTake) return;
+    const take = voiceTake;
+    if (take.recorder?.state !== 'recording') {
+      if (!take.started && take.cancelled) releaseVoiceTake(take);
+      return;
+    }
+    take.end = video.currentTime;
+    voice.disabled = true;
+    take.recorder.stop();
+    video.pause();
+  }
+
+  async function startVoiceTake() {
+    if (!canNarrate || voiceTake || recording || canvas.hidden) return;
+    if (video.ended || video.currentTime >= video.duration) {
+      voiceStatus.textContent = '再生バーで、声を入れたい場面を選んでください。';
+      return;
+    }
+    const take = {chunks:[], events:new AbortController()};
+    video.pause();
+    stopNarration();
+    voiceTake = take;
+    fileInput.disabled = play.disabled = speed.disabled = true;
+    updateAudioControls();
+    updateTime();
+    voiceStatus.textContent = 'マイクを準備しています…';
+    try {
+      audioContext ||= new AudioContextClass();
+      audioContext.resume().catch(() => {});
+      take.stream = await navigator.mediaDevices.getUserMedia({audio:true});
+      if (take.cancelled) {
+        releaseVoiceTake(take);
+        return;
+      }
+      const mimeType = ['audio/mp4', 'audio/webm;codecs=opus'].find(type => MediaRecorder.isTypeSupported(type));
+      const recorder = new MediaRecorder(take.stream, mimeType ? {mimeType} : undefined);
+      take.recorder = recorder;
+      recorder.addEventListener('dataavailable', event => {
+        if (event.data.size) take.chunks.push(event.data);
+      });
+      recorder.addEventListener('stop', () => finishVoiceTake(take), {once:true});
+      recorder.addEventListener('error', () => {
+        take.failed = true;
+        stopVoiceTake();
+      });
+      for (const track of take.stream.getAudioTracks()) {
+        track.addEventListener('ended', () => {
+          if (voiceTake === take) stopVoiceTake();
+        }, {signal:take.events.signal});
+      }
+      video.addEventListener('playing', () => {
+        try {
+          take.start = video.currentTime;
+          recorder.start();
+          take.started = true;
+          voice.textContent = '声の録音を止める';
+          voice.setAttribute('aria-pressed', 'true');
+          play.disabled = false;
+          updateAudioControls();
+          voiceStatus.textContent = 'マイク録音中';
+        } catch {
+          video.pause();
+          releaseVoiceTake(take);
+          voiceStatus.textContent = 'マイク録音を開始できませんでした。';
+        }
+      }, {once:true, signal:take.events.signal});
+      video.playbackRate = 1;
+      await video.play();
+    } catch (error) {
+      releaseVoiceTake(take);
+      if (!take.cancelled) voiceStatus.textContent = error.name === 'NotAllowedError'
+        ? 'マイク録音を開始できませんでした。Safariのマイク許可を確認してください。'
+        : 'マイク録音を開始できませんでした。';
+    }
+  }
+
+  voice.addEventListener('click', () => {
+    if (voiceTake) stopVoiceTake();
+    else startVoiceTake();
+  });
+  undoVoice.addEventListener('click', () => {
+    narration.pop();
+    playNarration();
+    updateAudioControls();
+    voiceStatus.textContent = '直前に追加した解説音声を削除しました。';
+  });
+
   function mixSourceAudio(stream) {
-    const AudioContextClass = window.AudioContext || window.webkitAudioContext;
     if (!AudioContextClass) return null;
     audioContext ||= new AudioContextClass();
     if (!audioSource) {
@@ -330,6 +513,7 @@
   function restoreEditor(session) {
     cancelAnimationFrame(session.frame);
     session.events.abort();
+    stopNarration();
     if (session.audio) audioSource.disconnect(session.audio);
     session.stream.getTracks().forEach(track => track.stop());
     video.pause();
@@ -338,7 +522,7 @@
     recording = undefined;
     fileInput.disabled = false;
     play.disabled = speed.disabled = canvas.hidden;
-    record.disabled = canvas.hidden;
+    updateAudioControls();
     discard.hidden = true;
     discard.disabled = false;
     record.setAttribute('aria-pressed', 'false');
@@ -406,6 +590,7 @@
   }
 
   function startExport() {
+    if (recording || voiceTake) return;
     const picture = document.createElement('canvas');
     const scale = Math.min(1, 1280 / Math.max(video.videoWidth, video.videoHeight));
     picture.width = Math.max(2, Math.round(video.videoWidth * scale / 2) * 2);
