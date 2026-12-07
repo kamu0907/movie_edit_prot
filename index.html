@@ -10,10 +10,15 @@
   header, .toolbar { display:flex; align-items:center; flex-wrap:wrap; gap:10px; }
   header { justify-content:space-between; margin-bottom:14px; }
   h1 { margin:0; font-size:clamp(20px,4vw,28px); }
-  button, select, label.pick { font:inherit; color:inherit; border:1px solid #465860; background:#202e35; border-radius:8px; min-height:44px; padding:8px 13px; }
+  button, select, label.pick, a.download { font:inherit; color:inherit; border:1px solid #465860; background:#202e35; border-radius:8px; min-height:44px; padding:8px 13px; }
   label.pick { display:inline-grid; place-items:center; background:#a5efb8; color:#10251a; font-weight:700; border:0; cursor:pointer; }
   button { cursor:pointer; }
   button:disabled, select:disabled { opacity:.48; cursor:default; }
+  label.pick:has(input:disabled) { opacity:.48; cursor:default; }
+  a.download { text-decoration:none; display:inline-flex; align-items:center; }
+  a.download[hidden] { display:none; }
+  #record[aria-pressed="true"] { border-color:#ff8d8d; background:#542b30; }
+  #recordStatus { color:#b7c8cd; }
   :focus-visible, .pick:focus-within { outline:2px solid #a5efb8; outline-offset:3px; }
   .visually-hidden { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); }
   #stage { position:relative; display:grid; place-items:center; height:min(57vh,620px); min-height:160px; background:#080d0f; border:1px solid #384850; border-radius:12px; overflow:hidden; }
@@ -22,7 +27,7 @@
   canvas { position:absolute; touch-action:none; cursor:crosshair; }
   #prompt { margin:16px; color:#b7c8cd; text-align:center; }
   .toolbar { margin-top:12px; }
-  #seek { flex:1 1 150px; min-width:90px; accent-color:#a5efb8; height:44px; }
+  #seek { flex:1 1 150px; min-width:90px; accent-color:#a5efb8; height:44px; touch-action:none; }
   #time { font-variant-numeric:tabular-nums; }
   #status { min-height:1.4em; color:#b7c8cd; overflow-wrap:anywhere; }
 </style>
@@ -52,6 +57,11 @@
   <button id="undo" disabled>元に戻す</button>
   <button id="clear" disabled>全部消す</button>
 </div>
+<div class="toolbar" aria-label="録画操作">
+  <button id="record" aria-pressed="false" disabled>録画開始</button>
+  <a id="download" class="download" hidden>動画を保存</a>
+  <span id="recordStatus" role="status"></span>
+</div>
 <p id="status" role="status">動画は端末内で読み込みます。</p>
 <script>
   const find = id => document.getElementById(id);
@@ -68,11 +78,22 @@
   const clear = find('clear');
   const status = find('status');
   const time = find('time');
+  const record = find('record');
+  const download = find('download');
+  const recordStatus = find('recordStatus');
   const context = canvas.getContext('2d');
+  const canRecord = typeof MediaRecorder !== 'undefined' && typeof canvas.captureStream === 'function';
   const strokes = [];
   let objectUrl;
   let activePointer;
   let currentStroke;
+  let seekPointer;
+  let recording;
+  let downloadUrl;
+  let audioContext;
+  let audioSource;
+
+  if (!canRecord) recordStatus.textContent = 'このブラウザでは録画できません。';
 
   function paint(stroke, startIndex = 0) {
     const {points} = stroke;
@@ -176,7 +197,7 @@
     video.hidden = canvas.hidden = true;
     prompt.hidden = false;
     prompt.textContent = '動画を読み込んでいます…';
-    play.disabled = speed.disabled = seek.disabled = true;
+    play.disabled = speed.disabled = seek.disabled = record.disabled = true;
     status.textContent = file.name;
     const previousUrl = objectUrl;
     objectUrl = URL.createObjectURL(file);
@@ -189,6 +210,7 @@
     video.hidden = canvas.hidden = false;
     prompt.hidden = true;
     play.disabled = speed.disabled = false;
+    record.disabled = !canRecord || !!recording;
     video.playbackRate = Number(speed.value);
     layoutInk();
     updateTime();
@@ -197,7 +219,7 @@
   video.addEventListener('error', () => {
     finishStroke();
     video.hidden = canvas.hidden = true;
-    play.disabled = speed.disabled = seek.disabled = true;
+    play.disabled = speed.disabled = seek.disabled = record.disabled = true;
     prompt.hidden = false;
     prompt.textContent = 'この動画は再生できませんでした。別の動画（MP4など）を選んでください。';
   });
@@ -218,5 +240,141 @@
   });
   speed.addEventListener('change', () => { video.playbackRate = Number(speed.value); });
   seek.addEventListener('input', () => { video.currentTime = Number(seek.value); });
+
+  function scrub(event) {
+    const bounds = seek.getBoundingClientRect();
+    const progress = (event.clientX - bounds.left) / bounds.width;
+    video.currentTime = Math.min(1, Math.max(0, progress)) * video.duration;
+    updateTime();
+  }
+
+  seek.addEventListener('pointerdown', event => {
+    if (seek.disabled || seekPointer !== undefined || event.button !== 0) return;
+    event.preventDefault();
+    seek.focus({preventScroll:true});
+    seekPointer = event.pointerId;
+    seek.setPointerCapture(seekPointer);
+    scrub(event);
+  });
+  seek.addEventListener('pointermove', event => {
+    if (event.pointerId === seekPointer) scrub(event);
+  });
+  seek.addEventListener('pointerup', event => {
+    if (event.pointerId === seekPointer) scrub(event);
+  });
+  seek.addEventListener('lostpointercapture', event => {
+    if (event.pointerId === seekPointer) seekPointer = undefined;
+  });
+
+  function mixSourceAudio(stream) {
+    const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+    if (!AudioContextClass) return null;
+    audioContext ||= new AudioContextClass();
+    if (!audioSource) {
+      audioSource = audioContext.createMediaElementSource(video);
+      audioSource.connect(audioContext.destination);
+    }
+    const destination = audioContext.createMediaStreamDestination();
+    audioSource.connect(destination);
+    for (const track of destination.stream.getAudioTracks()) stream.addTrack(track);
+    audioContext.resume().catch(() => {});
+    return destination;
+  }
+
+  function releaseRecording(session) {
+    cancelAnimationFrame(session.frame);
+    if (session.audio) audioSource.disconnect(session.audio);
+    session.stream.getTracks().forEach(track => track.stop());
+    recording = undefined;
+    fileInput.disabled = false;
+    record.disabled = canvas.hidden || !canRecord;
+    record.textContent = '録画開始';
+    record.setAttribute('aria-pressed', 'false');
+  }
+
+  function finishRecording(session) {
+    if (session.failed || !session.chunks.length) {
+      recordStatus.textContent = '録画を保存できませんでした。';
+    } else {
+      const mimeType = session.chunks[0].type || session.recorder.mimeType;
+      const extension = mimeType.includes('mp4') ? 'mp4' : 'webm';
+      const result = new Blob(session.chunks, {type:mimeType});
+      if (downloadUrl) URL.revokeObjectURL(downloadUrl);
+      downloadUrl = URL.createObjectURL(result);
+      download.href = downloadUrl;
+      download.download = '野球動画-解説.' + extension;
+      download.hidden = false;
+      recordStatus.textContent = '録画ができました。「動画を保存」を押してください。';
+    }
+    releaseRecording(session);
+  }
+
+  function startRecording() {
+    const picture = document.createElement('canvas');
+    const sourceFrame = document.createElement('canvas');
+    const scale = Math.min(1, 1280 / Math.max(video.videoWidth, video.videoHeight));
+    picture.width = sourceFrame.width = Math.max(2, Math.round(video.videoWidth * scale / 2) * 2);
+    picture.height = sourceFrame.height = Math.max(2, Math.round(video.videoHeight * scale / 2) * 2);
+    const output = picture.getContext('2d');
+    const frame = sourceFrame.getContext('2d');
+    const stream = picture.captureStream(30);
+    const session = {stream, chunks:[], audio:null, frame:0, failed:false};
+    try {
+      session.audio = mixSourceAudio(stream);
+      const types = ['video/mp4', 'video/webm;codecs=vp8,opus', 'video/webm'];
+      const mimeType = types.find(type => MediaRecorder.isTypeSupported(type));
+      const recorder = new MediaRecorder(stream, mimeType ? {mimeType} : undefined);
+      session.recorder = recorder;
+      recorder.addEventListener('dataavailable', event => {
+        if (event.data.size) session.chunks.push(event.data);
+      });
+      recorder.addEventListener('error', () => { session.failed = true; });
+      recorder.addEventListener('stop', () => finishRecording(session));
+
+      const startedAt = performance.now();
+      let lastFrameAt = -Infinity;
+      function paintRecording(now) {
+        if (now - lastFrameAt >= 32) {
+          lastFrameAt = now;
+          if (video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA && !video.seeking) {
+            frame.drawImage(video, 0, 0, picture.width, picture.height);
+          }
+          output.fillStyle = '#000';
+          output.fillRect(0, 0, picture.width, picture.height);
+          output.drawImage(sourceFrame, 0, 0);
+          output.drawImage(canvas, 0, 0, picture.width, picture.height);
+          const elapsed = '録画中 ' + formatTime((now - startedAt) / 1000);
+          if (recordStatus.textContent !== elapsed) recordStatus.textContent = elapsed;
+        }
+        session.frame = requestAnimationFrame(paintRecording);
+      }
+
+      recorder.start(1000);
+      recording = session;
+      fileInput.disabled = true;
+      record.textContent = '録画終了';
+      record.setAttribute('aria-pressed', 'true');
+      paintRecording(startedAt);
+    } catch {
+      releaseRecording(session);
+      recordStatus.textContent = '録画を開始できませんでした。';
+    }
+  }
+
+  record.addEventListener('click', () => {
+    if (!recording) {
+      if (video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA) {
+        recordStatus.textContent = '動画が表示されてから録画を開始してください。';
+        return;
+      }
+      startRecording();
+      return;
+    }
+    if (recording.recorder.state === 'inactive') return;
+    record.disabled = true;
+    cancelAnimationFrame(recording.frame);
+    recordStatus.textContent = '動画を作成しています…';
+    recording.recorder.stop();
+  });
 </script>
 </html>
